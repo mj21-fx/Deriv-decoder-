@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0" />
+<title>Precision Trading Dashboard — DERIV DECODER</title>
+<style>
+:root{--bg:#111; --card:#222; --text:#eee; --ok:#4CAF50; --bad:#F44336; --muted:#ccc;}
+body{font-family:Arial,Helvetica,sans-serif; background:var(--bg); color:var(--text); margin:0; padding:10px; position:relative; overflow-x:hidden;}
+#header{display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; margin-bottom:15px;}
+#header h2{margin:0; font-size:28px; letter-spacing:.3px;}
+#header span{font-size:14px; color:#4CAF50;}
+#apiContainer{margin-bottom:15px; text-align:center; width:100%;}
+#dashboard{display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:10px; margin-top:20px; position:relative; z-index:1;}
+.card{background:var(--card); padding:12px; border-radius:10px; box-shadow:0 0 5px rgba(0,0,0,.5); transition:all .5s ease;}
+.symbol{font-weight:bold; font-size:16px; margin-bottom:5px;}
+.signal{font-weight:bold; margin-top:5px; display:flex; align-items:center; gap:6px;}
+.buy{color:var(--ok);} .sell{color:var(--bad);} .hold{color:var(--muted);}
+.info{font-size:.85em; margin-top:2px;}
+.dot{width:8px; height:8px; border-radius:50%; display:inline-block; opacity:.5;}
+.flashGreen{animation:flashGreen 1s;} .flashRed{animation:flashRed 1s;}
+@keyframes flashGreen{0%{box-shadow:0 0 0 var(--ok);}50%{box-shadow:0 0 20px var(--ok);}100%{box-shadow:0 0 0 var(--ok);}}
+@keyframes flashRed{0%{box-shadow:0 0 0 var(--bad);}50%{box-shadow:0 0 20px var(--bad);}100%{box-shadow:0 0 0 var(--bad);}}
+#log{max-height:200px; overflow-y:auto; font-size:.85em; margin-top:10px;}
+#connectBtn{background:#2a2a2a; color:var(--text); border:1px solid #333; padding:8px 14px; border-radius:8px; cursor:pointer; margin-left:5px;}
+#connectBtn:hover{filter:brightness(1.1);}
+#apiTokenInput{background:#1a1a1a; color:var(--text); border:1px solid #333; padding:8px 10px; border-radius:8px; width:250px;}
+</style>
+</head>
+<body>
+<div id="header">
+<h2>Precision Trading</h2>
+<span>DERIV DECODER</span>
+</div>
+<div id="apiContainer">
+<input type="text" id="apiTokenInput" placeholder="Enter your Deriv API Token" />
+<button id="connectBtn">Connect</button>
+<div id="status" style="margin-top:5px; font-weight:bold;">Status: Not connected</div>
+</div>
+<div id="dashboard"></div>
+<div id="log"></div>
+<script>
+let token="", ws; 
+const symbolData={};
+const dashboardDiv=document.getElementById("dashboard"), logDiv=document.getElementById("log"), statusDiv=document.getElementById("status");
+const FAST_WINDOW=1300, LONG_WINDOW=4000, SIGNAL_THRESHOLD=3, SIGNAL_COOLDOWN_MS=2*60*60*1000;
+
+// ---- Logging ----
+function logMsg(msg,color="white"){const p=document.createElement("p"); p.style.color=color; p.textContent=msg; logDiv.appendChild(p); logDiv.scrollTop=logDiv.scrollHeight;}
+
+// ---- EMA calculation ----
+function calculateEMA(prices, period){
+    const k=2/(period+1); let emaArray=[];
+    if(prices.length<period) return emaArray;
+    let sma=prices.slice(0,period).reduce((a,b)=>a+b,0)/period;
+    emaArray[period-1]=sma;
+    let ema=sma;
+    for(let i=period;i<prices.length;i++){ ema=prices[i]*k + ema*(1-k); emaArray[i]=ema;}
+    return emaArray;
+}
+
+// ---- Determine signal ----
+function determineSignal(prices, currentSignal, lastChange){
+    if(prices.length<15) return currentSignal;
+    const ema15Array=calculateEMA(prices,15);
+    const ema15=ema15Array[ema15Array.length-1];
+    const currentPrice=prices[prices.length-1];
+    const recent=prices.slice(-FAST_WINDOW);
+    let up=0,down=0;
+    for(let i=1;i<recent.length;i++){ if(recent[i]>recent[i-1]) up++; else if(recent[i]<recent[i-1]) down++;}
+    const now=Date.now();
+    if(now-lastChange<SIGNAL_COOLDOWN_MS) return currentSignal;
+    let newSignal="HOLD";
+    if(currentPrice>ema15) newSignal="BUY";
+    else if(currentPrice<ema15) newSignal="SELL";
+    if(newSignal==="BUY" && up<=down*SIGNAL_THRESHOLD) newSignal=currentSignal==="BUY"?"BUY":"HOLD";
+    if(newSignal==="SELL" && down<=up*SIGNAL_THRESHOLD) newSignal=currentSignal==="SELL"?"SELL":"HOLD";
+    return newSignal;
+}
+
+// ---- Calculate strength ----
+function calculateStrength(prices){
+    if(prices.length<10) return 1;
+    const recent=prices.slice(-FAST_WINDOW);
+    let up=0,down=0;
+    for(let i=1;i<recent.length;i++){ if(recent[i]>recent[i-1]) up++; else if(recent[i]<recent[i-1]) down++;}
+    const ratio=Math.max(up,down)/(Math.min(up,down)+1);
+    if(ratio>=SIGNAL_THRESHOLD*2) return 3;
+    if(ratio>=SIGNAL_THRESHOLD) return 2;
+    return 1;
+}
+
+// ---- Update card UI ----
+function updateCard(sym){
+    const card=document.getElementById(`card-${sym}`);
+    const data=symbolData[sym];
+    if(!card||!data) return;
+    const displayPrice=data.lastPrice?Number(data.lastPrice).toFixed(5):"-";
+    let sl="-",tp="-";
+    if(data.lastPrice){
+        if(data.signal==="BUY"){ sl=(data.lastPrice*0.99).toFixed(5); tp=(data.lastPrice*1.03).toFixed(5);}
+        else if(data.signal==="SELL"){ sl=(data.lastPrice*1.01).toFixed(5); tp=(data.lastPrice*0.97).toFixed(5);}
+    }
+    const strength=calculateStrength(data.priceHistory);
+    let dots="";
+    for(let i=0;i<3;i++){
+        if(i<strength){
+            if(data.signal==="BUY") dots+='<span class="dot" style="background:#4CAF50;opacity:1"></span>';
+            else if(data.signal==="SELL") dots+='<span class="dot" style="background:#F44336;opacity:1"></span>';
+            else dots+='<span class="dot" style="background:#ccc;opacity:1"></span>';
+        } else {dots+='<span class="dot" style="background:#555;opacity:0.3"></span>';}
+    }
+    let conditionType="Trend Trade";
+    card.style.cssText="";
+    const ema15Array=calculateEMA(data.priceHistory,15);
+    const ema15=ema15Array[ema15Array.length-1]||data.lastPrice;
+    if((data.signal==="BUY" && data.lastPrice>ema15) || (data.signal==="SELL" && data.lastPrice<ema15)){
+        if(data.signal!="HOLD"){ conditionType="Trend Trade"; card.style.animation=`${data.signal==="BUY"?"flashGreen":"flashRed"} 1s infinite`;}}
+    card.innerHTML=`<div class="symbol">${data.display}</div>
+    <div>Price: ${displayPrice}</div>
+    <div class="signal ${data.signal.toLowerCase()}">Signal: ${data.signal} ${dots}</div>
+    <div class="info">SL: ${sl} | TP: ${tp} | Conditions: ${conditionType}</div>`;
+    if(data.signal==="BUY"){ card.classList.add("flashGreen"); setTimeout(()=>card.classList.remove("flashGreen"),1000);}
+    else if(data.signal==="SELL"){ card.classList.add("flashRed"); setTimeout(()=>card.classList.remove("flashRed"),1000);}
+}
+
+// ---- Initialize dashboard ----
+function initDashboard(symbols){
+    dashboardDiv.innerHTML="";
+    symbols.forEach(s=>{
+        symbolData[s.symbol]={display:s.display,priceHistory:[],lastPrice:0,signal:"HOLD",lastSignalChange:0};
+        const card=document.createElement("div");
+        card.className="card";
+        card.id=`card-${s.symbol}`;
+        card.innerHTML=`<div class="symbol">${s.display}</div><div>Price: -</div>
+        <div class="signal hold">Signal: HOLD<span class="dot" style="background:#ccc;opacity:1"></span>
+        <span class="dot" style="background:#555;opacity:0.3"></span><span class="dot" style="background:#555;opacity:0.3"></span></div>
+        <div class="info">SL: - | TP: - | Conditions: -</div>`;
+        dashboardDiv.appendChild(card);
+    });
+}
+
+// ---- Telegram integration ----
+function sendTelegramSignal(symbol, signal, price, sl, tp, strength, condition){
+    const botToken = "8300276576:AAGbT5GIIXKLOwinGNuQgDah5DBrmTCsH0U";
+    const chatId = "-1003095693576"; // ✅ Updated chat ID
+    let dots="";
+    for(let i=0;i<3;i++){
+        if(i<strength){
+            if(signal==="BUY") dots+="🟢";
+            else if(signal==="SELL") dots+="🔴";
+            else dots+="⚪";
+        } else {dots+="⚫";}
+    }
+    const message=`📊 Signal Alert:
+Symbol: ${symbol}
+Signal: ${signal} ${dots}
+Price: ${price}
+SL: ${sl}
+TP: ${tp}
+Condition: ${condition}`;
+    fetch(`https://api.telegram.org/bot${botToken}/sendMessage?chat_id=${chatId}&text=${encodeURIComponent(message)}`)
+        .then(res=>res.json()).then(data=>{if(data.ok) console.log("Telegram message sent ✅"); else console.error("Telegram error:",data.description);})
+        .catch(err=>console.error("Fetch error:",err));
+}
+
+// ---- Connect to Deriv WebSocket ----
+function connect(){
+    if(!token){alert("Enter a valid API token"); return;}
+    ws=new WebSocket("wss://ws.binaryws.com/websockets/v3?app_id=1089");
+    ws.onopen=()=>{logMsg("WebSocket connected ✅","lime"); statusDiv.textContent="Status: Connected"; ws.send(JSON.stringify({authorize:token}));};
+    ws.onmessage=(event)=>{
+        let data;
+        try{data=JSON.parse(event.data);}catch(e){logMsg("JSON parse error","red"); return;}
+        if(data.authorize){
+            if(data.authorize.error){logMsg("Auth failed","red"); statusDiv.textContent="Status: Auth Failed"; return;}
+            logMsg("Authorized ✅","green"); statusDiv.textContent="Status: Authorized"; 
+            ws.send(JSON.stringify({active_symbols:"brief",product_type:"basic"}));
+        }
+        if(data.active_symbols){
+            const list=data.active_symbols.map(s=>({symbol:s.symbol,display:s.display_name})).sort((a,b)=>a.display.localeCompare(b.display));
+            initDashboard(list); list.forEach(sym=>ws.send(JSON.stringify({ticks:sym.symbol,subscribe:1})));
+        }
+        if(data.tick){
+            const sym=data.tick.symbol; if(!symbolData[sym]) return; const price=data.tick.quote; if(price===undefined) return;
+            const s=symbolData[sym]; s.lastPrice=price; s.priceHistory.push(price); if(s.priceHistory.length>LONG_WINDOW) s.priceHistory.shift();
+            const newSignal=determineSignal(s.priceHistory,s.signal,s.lastSignalChange);
+
+            if(newSignal!==s.signal){
+                s.signal=newSignal;
+                s.lastSignalChange=Date.now();
+                updateCard(sym);
+
+                // Only send BUY or SELL signals
+                if(s.signal==="BUY" || s.signal==="SELL"){
+                    const strength=calculateStrength(s.priceHistory);
+                    let condition="Trend Trade";
+                    const ema15Array=calculateEMA(s.priceHistory,15);
+                    const ema15=ema15Array[ema15Array.length-1]||s.lastPrice;
+                    if((s.signal==="BUY" && s.lastPrice>ema15) || (s.signal==="SELL" && s.lastPrice<ema15)){
+                        if(s.signal!="HOLD") condition="Trend Trade";
+                    }
+                    sendTelegramSignal(
+                        s.display,
+                        s.signal,
+                        s.lastPrice,
+                        s.signal==="BUY"?(s.lastPrice*0.99).toFixed(5):(s.lastPrice*1.01).toFixed(5),
+                        s.signal==="BUY"?(s.lastPrice*1.03).toFixed(5):(s.lastPrice*0.97).toFixed(5),
+                        strength,
+                        condition
+                    );
+                }
+            } else {updateCard(sym);}
+        }
+    };
+    ws.onclose=()=>{logMsg("WebSocket closed. Reconnecting in 3s","orange"); statusDiv.textContent="Status: Disconnected"; setTimeout(connect,3000);};
+    ws.onerror=(err)=>{logMsg("WebSocket error","red"); console.error(err);};
+}
+
+// ---- Connect button ----
+document.getElementById("connectBtn").addEventListener("click",()=>{
+    const newToken=document.getElementById("apiTokenInput").value.trim();
+    if(!newToken){alert("Enter a valid API token"); return;}
+    token=newToken; if(ws) try{ws.close();}catch(_){}
+    connect();
+});
+</script>
+</body>
+</html>
